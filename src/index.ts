@@ -60,7 +60,11 @@ function createApp(deps: AppDeps): express.Application {
 }
 
 async function main(): Promise<void> {
-  const dataDir = process.env.DATA_DIR || join(__dirname, '../data');
+  // Default to ~/.openclaw/task for data storage
+  const defaultDataDir = process.env.HOME
+    ? join(process.env.HOME, '.openclaw', 'task')
+    : join(__dirname, '../data');
+  const dataDir = process.env.DATA_DIR || defaultDataDir;
   const port = parseInt(process.env.PORT || '3001', 10);
 
   logger.info('Starting TaskHub server', { port, dataDir });
