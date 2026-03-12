@@ -4,6 +4,9 @@
   "description": "Lightweight multi-agent task management system for OpenClaw",
   "main": "dist/index.js",
   "type": "module",
+  "bin": {
+    "taskhub": "./bin/taskhub.mjs"
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
