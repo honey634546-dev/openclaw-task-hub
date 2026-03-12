@@ -299,5 +299,105 @@ export function createTaskRouter(deps: TaskRouterDeps): Router {
     }
   });
 
+  // POST /api/tasks/tool - Unified tool endpoint for agents
+  router.post('/tool', async (req: Request, res: Response) => {
+    try {
+      const { action, task_id, title, description, priority, assigneeId, status, delegationChain, details } = req.body;
+      const actor = req.headers['x-actor'] as string || 'agent';
+      const taskId = task_id;
+
+      let result: Task | null = null;
+
+      switch (action) {
+        case 'create': {
+          if (!title) {
+            return res.status(400).json({ success: false, error: 'title is required' });
+          }
+          result = await taskStore.create({
+            title,
+            description: description || '',
+            priority: priority || 'medium',
+            createdBy: actor,
+            delegationChain,
+          });
+
+          // Auto-assign if specified
+          if (assigneeId && result) {
+            result = await taskStore.assign(result.id, assigneeId, actor);
+            await agentStore.setCurrentTask(assigneeId, result.id);
+          }
+          break;
+        }
+
+        case 'update_status': {
+          if (!taskId || !status) {
+            return res.status(400).json({ success: false, error: 'task_id and status are required' });
+          }
+          result = await taskStore.updateStatus(taskId, status as TaskStatus, actor, details);
+
+          // Clear agent's current task if completed
+          if (result?.assigneeId && ['completed', 'partial', 'failed'].includes(status)) {
+            await agentStore.setCurrentTask(result.assigneeId, null);
+          }
+          break;
+        }
+
+        case 'assign': {
+          if (!taskId || !assigneeId) {
+            return res.status(400).json({ success: false, error: 'task_id and assigneeId are required' });
+          }
+          result = await taskStore.assign(taskId, assigneeId, actor);
+          await agentStore.setCurrentTask(assigneeId, taskId);
+          break;
+        }
+
+        case 'get': {
+          if (!taskId) {
+            return res.status(400).json({ success: false, error: 'task_id is required' });
+          }
+          result = await taskStore.findById(taskId) || null;
+          break;
+        }
+
+        case 'list': {
+          const tasks = await taskStore.findAll();
+          return res.json({ success: true, data: tasks });
+        }
+
+        case 'list_by_agent': {
+          if (!assigneeId) {
+            return res.status(400).json({ success: false, error: 'assigneeId is required' });
+          }
+          const tasks = await taskStore.findByAssignee(assigneeId);
+          return res.json({ success: true, data: tasks });
+        }
+
+        default:
+          return res.status(400).json({ success: false, error: `Unknown action: ${action}` });
+      }
+
+      if (result) {
+        broadcast({
+          type: action === 'create' ? 'task:created' : 'task:updated',
+          payload: result,
+          timestamp: Date.now(),
+        });
+      }
+
+      const response: ApiResponse<Task | null> = {
+        success: true,
+        data: result,
+      };
+
+      res.json(response);
+    } catch (error) {
+      const response: ApiResponse = {
+        success: false,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      };
+      res.status(500).json(response);
+    }
+  });
+
   return router;
 }
