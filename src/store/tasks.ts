@@ -3,8 +3,6 @@ import { FileStore } from './file.js';
 import { Task, TaskLog, TaskStatus, VALID_TRANSITIONS } from '../types/index.js';
 import { logger } from '../utils/logger.js';
 
-const TASKS_FILE = 'tasks.json';
-
 export class TaskStore {
   private store: FileStore;
 
@@ -12,35 +10,40 @@ export class TaskStore {
     this.store = store;
   }
 
-  private readTasks(): Task[] {
-    return this.store.read<Task[]>(TASKS_FILE, []);
+  private index(): string[] {
+    return this.store.readIndex();
   }
 
-  private writeTasks(tasks: Task[]): void {
-    this.store.write(TASKS_FILE, tasks);
+  private saveIndex(ids: string[]): void {
+    this.store.writeIndex(ids);
   }
 
   async findAll(): Promise<Task[]> {
-    return this.readTasks();
+    const ids = this.index();
+    const tasks: Task[] = [];
+    for (const id of ids) {
+      const task = await this.findById(id);
+      if (task) tasks.push(task);
+    }
+    return tasks;
   }
 
   async findById(id: string): Promise<Task | undefined> {
-    const tasks = this.readTasks();
-    return tasks.find(t => t.id === id);
+    return this.store.readTask<Task>(id, 'task.json', undefined);
   }
 
   async findByStatus(status: TaskStatus): Promise<Task[]> {
-    const tasks = this.readTasks();
+    const tasks = await this.findAll();
     return tasks.filter(t => t.status === status);
   }
 
   async findByAssignee(assigneeId: string): Promise<Task[]> {
-    const tasks = this.readTasks();
+    const tasks = await this.findAll();
     return tasks.filter(t => t.assigneeId === assigneeId);
   }
 
   async findByBoard(boardId: string): Promise<Task[]> {
-    const tasks = this.readTasks();
+    const tasks = await this.findAll();
     return tasks.filter(t => t.boardId === boardId);
   }
 
@@ -53,11 +56,11 @@ export class TaskStore {
     parentTaskId?: string | null;
     delegationChain?: string[];
   }): Promise<Task> {
-    const tasks = this.readTasks();
     const now = Date.now();
+    const taskId = uuidv4();
 
     const task: Task = {
-      id: uuidv4(),
+      id: taskId,
       title: data.title,
       description: data.description,
       status: 'created',
@@ -80,32 +83,29 @@ export class TaskStore {
       ],
     };
 
-    tasks.push(task);
-    this.writeTasks(tasks);
-    logger.info('Task created', { taskId: task.id, title: task.title });
+    // Save task to its own directory
+    this.store.writeTask(taskId, 'task.json', task);
+
+    // Add to index
+    await this.store.addToIndex(taskId);
+
+    logger.info('Task created', { taskId, title: task.title });
 
     return task;
   }
 
   async update(id: string, data: Partial<Pick<Task, 'title' | 'description' | 'priority' | 'boardId'>>, actor: string): Promise<Task | null> {
-    const tasks = this.readTasks();
-    const index = tasks.findIndex(t => t.id === id);
-
-    if (index === -1) {
-      return null;
-    }
+    const task = await this.findById(id);
+    if (!task) return null;
 
     const now = Date.now();
-    const task = tasks[index];
 
-    // Update fields
     if (data.title !== undefined) task.title = data.title;
     if (data.description !== undefined) task.description = data.description;
     if (data.priority !== undefined) task.priority = data.priority;
     if (data.boardId !== undefined) task.boardId = data.boardId;
     task.updatedAt = now;
 
-    // Add log
     task.logs.push({
       id: uuidv4(),
       action: 'task_updated',
@@ -114,44 +114,36 @@ export class TaskStore {
       details: data,
     });
 
-    this.writeTasks(tasks);
+    this.store.writeTask(id, 'task.json', task);
     logger.info('Task updated', { taskId: id });
 
     return task;
   }
 
   async delete(id: string): Promise<boolean> {
-    const tasks = this.readTasks();
-    const index = tasks.findIndex(t => t.id === id);
+    const task = await this.findById(id);
+    if (!task) return false;
 
-    if (index === -1) {
-      return false;
-    }
+    // Delete task directory
+    this.store.deleteTaskDir(id);
 
-    tasks.splice(index, 1);
-    this.writeTasks(tasks);
+    // Remove from index
+    await this.store.removeFromIndex(id);
+
     logger.info('Task deleted', { taskId: id });
-
     return true;
   }
 
   async assign(id: string, assigneeId: string, actor: string): Promise<Task | null> {
-    const tasks = this.readTasks();
-    const index = tasks.findIndex(t => t.id === id);
-
-    if (index === -1) {
-      return null;
-    }
+    const task = await this.findById(id);
+    if (!task) return null;
 
     const now = Date.now();
-    const task = tasks[index];
 
-    // Update assignment
     task.assigneeId = assigneeId;
     task.status = task.status === 'created' ? 'assigned' : task.status;
     task.updatedAt = now;
 
-    // Add log
     task.logs.push({
       id: uuidv4(),
       action: 'task_assigned',
@@ -160,25 +152,19 @@ export class TaskStore {
       details: { assigneeId },
     });
 
-    this.writeTasks(tasks);
+    this.store.writeTask(id, 'task.json', task);
     logger.info('Task assigned', { taskId: id, assigneeId });
 
     return task;
   }
 
   async updateStatus(id: string, newStatus: TaskStatus, actor: string, details?: Record<string, unknown>): Promise<Task | null> {
-    const tasks = this.readTasks();
-    const index = tasks.findIndex(t => t.id === id);
-
-    if (index === -1) {
-      return null;
-    }
+    const task = await this.findById(id);
+    if (!task) return null;
 
     const now = Date.now();
-    const task = tasks[index];
     const currentStatus = task.status;
 
-    // Validate transition
     const allowedTransitions = VALID_TRANSITIONS[currentStatus];
     if (!allowedTransitions.includes(newStatus)) {
       logger.warn('Invalid status transition', { taskId: id, from: currentStatus, to: newStatus });
@@ -188,12 +174,10 @@ export class TaskStore {
     task.status = newStatus;
     task.updatedAt = now;
 
-    // Set completedAt for terminal states
     if (['completed', 'partial', 'failed'].includes(newStatus)) {
       task.completedAt = now;
     }
 
-    // Add log
     task.logs.push({
       id: uuidv4(),
       action: `status_changed_to_${newStatus}`,
@@ -202,22 +186,17 @@ export class TaskStore {
       details,
     });
 
-    this.writeTasks(tasks);
+    this.store.writeTask(id, 'task.json', task);
     logger.info('Task status changed', { taskId: id, status: newStatus });
 
     return task;
   }
 
   async addLog(id: string, action: string, actor: string, details?: Record<string, unknown>): Promise<Task | null> {
-    const tasks = this.readTasks();
-    const index = tasks.findIndex(t => t.id === id);
-
-    if (index === -1) {
-      return null;
-    }
+    const task = await this.findById(id);
+    if (!task) return null;
 
     const now = Date.now();
-    const task = tasks[index];
 
     task.logs.push({
       id: uuidv4(),
@@ -228,7 +207,7 @@ export class TaskStore {
     });
     task.updatedAt = now;
 
-    this.writeTasks(tasks);
+    this.store.writeTask(id, 'task.json', task);
     return task;
   }
 }
